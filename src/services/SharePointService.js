@@ -999,6 +999,22 @@ export class SharePointService {
 
       console.log(`✅ Loaded ${assignmentItems.length} assignments from SharePoint`);
 
+      // A save writes the schedule record first, then its assignments one by one. Until they
+      // match, a save is still running or stopped partway. Records saved by older versions of
+      // the app have no fingerprint and can't be checked.
+      const savedFingerprint = String(scheduleRecord.AssignmentsSummary || '').match(/fp-[0-9a-f]{8}/)?.[0];
+      if (strict && savedFingerprint) {
+        const loadedFingerprint = this.getAssignmentsFingerprint(assignmentItems.map(item => ({
+          staffId: item.StaffID,
+          studentId: item.StudentID,
+          session: item.Session,
+          program: item.Program
+        })));
+        if (loadedFingerprint !== savedFingerprint) {
+          throw new Error('The last schedule save is still running or did not finish. Try again in a minute, or save the schedule again.');
+        }
+      }
+
       // Step 3: Convert SharePoint items to Assignment objects
       const assignments = assignmentItems.map(item => {
         const normalizedStaffId = Number.isFinite(Number(item.StaffID)) ? Number(item.StaffID) : item.StaffID;
@@ -1700,8 +1716,19 @@ export class SharePointService {
     }
   }
 
+  /** Short code that changes whenever the set of assignments does (FNV-1a hash). */
+  getAssignmentsFingerprint(assignments) {
+    const keys = [...new Set(assignments.map(a => this.buildAssignmentSyncKey(a)))].sort().join('|');
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < keys.length; i++) {
+      hash = Math.imul(hash ^ keys.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    return `fp-${hash.toString(16).padStart(8, '0')}`;
+  }
+
   generateAssignmentsSummary(assignments) {
     const summary = {
+      fingerprint: this.getAssignmentsFingerprint(assignments),
       totalAssignments: assignments.length,
       byProgram: {},
       bySession: {},

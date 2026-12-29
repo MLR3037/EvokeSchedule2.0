@@ -256,6 +256,31 @@ describe('review fixes', () => {
     expect(report.meta.dailyRefresh).toBeUndefined();
   });
 
+  test('3: a partly saved schedule is rejected until its assignments match', async () => {
+    quiet();
+    const service = Object.create(SharePointService.prototype);
+    Object.assign(service, { siteUrl: 'https://example.test', accessToken: 'token', isAuthenticated: () => true });
+    const item = (StaffID, StudentID, Session) => ({ StaffID, StudentID, Session, Program: 'Primary' });
+    const first = { staffId: 10, studentId: 1, session: 'AM', program: 'Primary' };
+    const second = { staffId: 11, studentId: 1, session: 'PM', program: 'primary' };
+    const record = { ID: 7, AssignmentsSummary: service.generateAssignmentsSummary([first, second, second]) };
+    service.retryFetch = async () => ({ ok: true, json: async () => ({ d: { results: [record] } }) });
+    const load = (items) => {
+      service.fetchAllPages = async () => items;
+      return service.loadSchedule('2026-12-29', { strict: true });
+    };
+
+    await expect(load([item(10, 1, 'AM')])).rejects.toThrow('did not finish');
+    await expect(load([item(10, 1, 'AM'), item(12, 1, 'PM')])).rejects.toThrow('did not finish');
+    expect((await load([item(11, 1, 'PM'), item(10, 1, 'AM')])).assignments).toHaveLength(2);
+
+    // The schedule screen still opens a partial save, and older records still load.
+    service.fetchAllPages = async () => [item(10, 1, 'AM')];
+    expect((await service.loadSchedule('2026-12-29')).assignments).toHaveLength(1);
+    record.AssignmentsSummary = '{"totalAssignments":2}';
+    expect((await load([item(10, 1, 'AM')])).assignments).toHaveLength(1);
+  });
+
   test('4: a refresh keeps the saved session times over older ones in this browser', async () => {
     const sp = makeSharePoint();
     const key = 'evoke-schedule-lunch-2026-12-29';
