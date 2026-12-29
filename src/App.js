@@ -19,7 +19,8 @@ import {
   Check,
   AlertCircle,
   X,
-  ExternalLink
+  ExternalLink,
+  FileText
 } from 'lucide-react';
 
 // Import our new components and services
@@ -28,6 +29,8 @@ import { SharePointService } from './services/SharePointService.js';
 import { PeoplePickerService } from './services/PeoplePickerService.js';
 import { AutoAssignmentEngine } from './services/AutoAssignmentEngine.js';
 import { ExcelExportService } from './services/ExcelExportService.js';
+import { AttendanceReportService, DAILY_REFRESH_HOUR } from './services/AttendanceReportService.js';
+import { formatReportDate } from './services/AttendanceReport.js';
 import { 
   ScheduleGrid, 
   ScheduleTableView,
@@ -43,12 +46,15 @@ import {
 } from './components/DataManagementComponents.js';
 import TeamManagement from './components/TeamManagement.js';
 import AttendanceManagement from './components/AttendanceManagement.js';
+import AttendanceReportView from './components/AttendanceReportView.js';
 import { TrainingTracker } from './components/TrainingTracker.js';
 import LiveScheduleView from './components/LiveScheduleView.js';
 import TeamsGridView from './components/TeamsGridView.js';
 import ScheduleGridView from './components/ScheduleGridView.js';
 import { runTests } from './tests/SchedulingTestSuite.js';
 import ErrorBoundary from './components/ErrorBoundary.js';
+
+const NO_EDITS = {};
 
 const ABAScheduler = () => {
   // Helper function to format date in local timezone (avoids UTC conversion issues)
@@ -74,6 +80,7 @@ const ABAScheduler = () => {
   const [sharePointService] = useState(() => new SharePointService(spConfig));
   const [peoplePickerService] = useState(() => new PeoplePickerService(spConfig));
   const [autoAssignEngine] = useState(() => new AutoAssignmentEngine());
+  const [attendanceReportService] = useState(() => new AttendanceReportService(sharePointService));
 
 
   // Authentication state
@@ -101,6 +108,10 @@ const ABAScheduler = () => {
   const [editingStudent, setEditingStudent] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
 
+  // Attendance report: unsaved edits by date, and a counter that reloads the tab after a rebuild
+  const [attendanceReportEdits, setAttendanceReportEdits] = useState({});
+  const [attendanceReportVersion, setAttendanceReportVersion] = useState(0);
+
   // Test state
   const [testResults, setTestResults] = useState(null);
   const [isTestRunning, setIsTestRunning] = useState(false);
@@ -108,6 +119,39 @@ const ABAScheduler = () => {
   useEffect(() => {
     initializeApp();
   }, []);
+
+  // Refresh today's attendance report from the latest saved schedule at 11 AM,
+  // or as soon as the app is opened after that.
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let running = false;
+    let finishedDay = null;
+    let retryAt = 0;
+
+    const checkDailyReport = async () => {
+      const now = new Date();
+      const today = formatReportDate(now);
+      if (running || finishedDay === today || now.getTime() < retryAt || now.getHours() < DAILY_REFRESH_HOUR) return;
+      running = true;
+      try {
+        if (await attendanceReportService.runDailyRefresh(now)) {
+          finishedDay = today;
+          setAttendanceReportVersion(v => v + 1);
+        } else {
+          retryAt = Date.now() + 5 * 60 * 1000; // No schedule saved yet
+        }
+      } catch (error) {
+        console.error('Daily attendance report refresh failed, will retry:', error);
+        retryAt = Date.now() + 5 * 60 * 1000;
+      } finally {
+        running = false;
+      }
+    };
+
+    checkDailyReport();
+    const timer = setInterval(checkDailyReport, 60 * 1000);
+    return () => clearInterval(timer);
+  }, [isAuthenticated, attendanceReportService]);
 
 
   // Initialize application
@@ -1505,7 +1549,17 @@ const handleAssignmentRemove = (assignmentId) => {
         setSchedule(scheduleToSave);
         setDataLoadedAt(new Date()); // Reset the load time since we just saved
         console.log('✅ Schedule saved successfully to SharePoint');
-        alert('Schedule saved successfully! Historical data is now available for rule checking.');
+
+        let reportMessage;
+        try {
+          await attendanceReportService.saveFromSchedule({ schedule: scheduleToSave, students, staff, date: currentDate });
+          setAttendanceReportVersion(v => v + 1);
+          reportMessage = 'The attendance report was saved to the Attendance Reports folder in SharePoint.';
+        } catch (reportError) {
+          console.error('Error saving attendance report:', reportError);
+          reportMessage = `⚠️ The attendance report was NOT saved: ${reportError.message}`;
+        }
+        alert(`Schedule saved successfully! Historical data is now available for rule checking.\n\n${reportMessage}`);
       } else {
         console.log('ℹ️ Schedule save failed - check browser console for details');
         alert('Failed to save schedule. Please check the browser console (F12 → Console) for detailed error information. This might be due to missing SharePoint lists, permissions, or column naming issues.');
@@ -2338,6 +2392,7 @@ const handleAssignmentRemove = (assignmentId) => {
               { id: 'students', label: 'Students', icon: Users },
               { id: 'teams', label: 'Teams', icon: Users },
               { id: 'attendance', label: 'Attendance', icon: Calendar },
+              { id: 'attendance-report', label: 'Attendance Report', icon: FileText },
               { id: 'training', label: 'Training', icon: GraduationCap },
               { id: 'validation', label: 'Validation', icon: BarChart3 },
               { id: 'rules', label: 'Rules', icon: Settings },
@@ -2755,6 +2810,20 @@ const handleAssignmentRemove = (assignmentId) => {
                   onResetAllAttendance={clearAllAttendance}
                 />
               </div>
+            )}
+
+            {/* Attendance Report Tab */}
+            {activeTab === 'attendance-report' && (
+              <AttendanceReportView
+                reportService={attendanceReportService}
+                currentDate={currentDate}
+                version={attendanceReportVersion}
+                edits={attendanceReportEdits[formatReportDate(currentDate)] || NO_EDITS}
+                onEditsChange={(edits) => setAttendanceReportEdits(prev => ({
+                  ...prev,
+                  [formatReportDate(currentDate)]: edits
+                }))}
+              />
             )}
 
             {/* Training Tab */}
