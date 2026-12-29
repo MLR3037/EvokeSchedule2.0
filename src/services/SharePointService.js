@@ -905,7 +905,8 @@ export class SharePointService {
   /**
    * Load schedule data for a specific date
    */
-  async loadSchedule(date) {
+  async loadSchedule(date, { strict = false } = {}) {
+    // strict: throw when SharePoint can't be read, instead of returning an empty or partial schedule
     try {
       // Format date in LOCAL timezone to avoid UTC conversion issues
       const dateString = typeof date === 'string' 
@@ -934,6 +935,7 @@ export class SharePointService {
       ];
 
       let scheduleRecord = null;
+      let failedLookups = 0;
       for (const lookupUrl of scheduleLookupQueries) {
         console.log('🔍 Fetching schedule metadata from:', lookupUrl);
 
@@ -948,6 +950,7 @@ export class SharePointService {
         if (!scheduleResponse.ok) {
           const errorText = await scheduleResponse.text();
           console.warn('⚠️ Schedule metadata lookup failed:', scheduleResponse.status, errorText);
+          failedLookups++;
           continue;
         }
 
@@ -957,6 +960,10 @@ export class SharePointService {
           scheduleRecord = result;
           break;
         }
+      }
+
+      if (strict && !scheduleRecord && failedLookups === scheduleLookupQueries.length) {
+        throw new Error('Could not load the saved schedule from SharePoint.');
       }
 
       if (!scheduleRecord) {
@@ -985,6 +992,7 @@ export class SharePointService {
       try {
         assignmentItems = await this.fetchAllPages(assignmentsUrl);
       } catch (err) {
+        if (strict) throw new Error('Could not load the saved staff assignments from SharePoint.');
         console.warn(`⚠️ Failed to load DailyAssignments for schedule ${scheduleId}:`, err.message);
         console.warn('⚠️ Continuing with ScheduleHistory metadata and trainee assignments only.');
       }
@@ -1047,6 +1055,7 @@ export class SharePointService {
       
     } catch (error) {
       console.error('Error in loadSchedule:', error);
+      if (strict) throw error;
       // Return empty schedule on error
       const dateString = typeof date === 'string' ? date : date.toISOString().split('T')[0];
       return new Schedule({ 
