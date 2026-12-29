@@ -905,7 +905,8 @@ export class SharePointService {
   /**
    * Load schedule data for a specific date
    */
-  async loadSchedule(date) {
+  async loadSchedule(date, { strict = false } = {}) {
+    // strict: throw when SharePoint can't be read, instead of returning an empty or partial schedule
     try {
       // Format date in LOCAL timezone to avoid UTC conversion issues
       const dateString = typeof date === 'string' 
@@ -934,6 +935,7 @@ export class SharePointService {
       ];
 
       let scheduleRecord = null;
+      let failedLookups = 0;
       for (const lookupUrl of scheduleLookupQueries) {
         console.log('🔍 Fetching schedule metadata from:', lookupUrl);
 
@@ -948,6 +950,7 @@ export class SharePointService {
         if (!scheduleResponse.ok) {
           const errorText = await scheduleResponse.text();
           console.warn('⚠️ Schedule metadata lookup failed:', scheduleResponse.status, errorText);
+          failedLookups++;
           continue;
         }
 
@@ -957,6 +960,10 @@ export class SharePointService {
           scheduleRecord = result;
           break;
         }
+      }
+
+      if (strict && !scheduleRecord && failedLookups === scheduleLookupQueries.length) {
+        throw new Error('Could not load the saved schedule from SharePoint.');
       }
 
       if (!scheduleRecord) {
@@ -985,11 +992,28 @@ export class SharePointService {
       try {
         assignmentItems = await this.fetchAllPages(assignmentsUrl);
       } catch (err) {
+        if (strict) throw new Error('Could not load the saved staff assignments from SharePoint.');
         console.warn(`⚠️ Failed to load DailyAssignments for schedule ${scheduleId}:`, err.message);
         console.warn('⚠️ Continuing with ScheduleHistory metadata and trainee assignments only.');
       }
 
       console.log(`✅ Loaded ${assignmentItems.length} assignments from SharePoint`);
+
+      // A save writes the schedule record first, then its assignments one by one. Until they
+      // match, a save is still running or stopped partway. Records saved by older versions of
+      // the app have no fingerprint and can't be checked.
+      const savedFingerprint = String(scheduleRecord.AssignmentsSummary || '').match(/fp-[0-9a-f]{8}/)?.[0];
+      if (strict && savedFingerprint) {
+        const loadedFingerprint = this.getAssignmentsFingerprint(assignmentItems.map(item => ({
+          staffId: item.StaffID,
+          studentId: item.StudentID,
+          session: item.Session,
+          program: item.Program
+        })));
+        if (loadedFingerprint !== savedFingerprint) {
+          throw new Error('The last schedule save is still running or did not finish. Try again in a minute, or save the schedule again.');
+        }
+      }
 
       // Step 3: Convert SharePoint items to Assignment objects
       const assignments = assignmentItems.map(item => {
@@ -1047,6 +1071,7 @@ export class SharePointService {
       
     } catch (error) {
       console.error('Error in loadSchedule:', error);
+      if (strict) throw error;
       // Return empty schedule on error
       const dateString = typeof date === 'string' ? date : date.toISOString().split('T')[0];
       return new Schedule({ 
@@ -1691,8 +1716,19 @@ export class SharePointService {
     }
   }
 
+  /** Short code that changes whenever the set of assignments does (FNV-1a hash). */
+  getAssignmentsFingerprint(assignments) {
+    const keys = [...new Set(assignments.map(a => this.buildAssignmentSyncKey(a)))].sort().join('|');
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < keys.length; i++) {
+      hash = Math.imul(hash ^ keys.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    return `fp-${hash.toString(16).padStart(8, '0')}`;
+  }
+
   generateAssignmentsSummary(assignments) {
     const summary = {
+      fingerprint: this.getAssignmentsFingerprint(assignments),
       totalAssignments: assignments.length,
       byProgram: {},
       bySession: {},

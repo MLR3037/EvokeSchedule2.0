@@ -2819,10 +2819,11 @@ const handleAssignmentRemove = (assignmentId) => {
                 currentDate={currentDate}
                 version={attendanceReportVersion}
                 edits={attendanceReportEdits[formatReportDate(currentDate)] || NO_EDITS}
-                onEditsChange={(edits) => setAttendanceReportEdits(prev => ({
+                onEditsChange={(update) => setAttendanceReportEdits(prev => ({
                   ...prev,
-                  [formatReportDate(currentDate)]: edits
+                  [formatReportDate(currentDate)]: update(prev[formatReportDate(currentDate)] || NO_EDITS)
                 }))}
+                onSavedElsewhere={() => setAttendanceReportVersion(v => v + 1)}
               />
             )}
 

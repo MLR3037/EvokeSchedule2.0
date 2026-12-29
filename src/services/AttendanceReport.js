@@ -5,9 +5,9 @@ import * as XLSX from 'xlsx';
  * them to and from the Excel workbook stored in SharePoint.
  *
  * The workbook is the only copy of the report. Hidden columns remember the times
- * the schedule supplied, so a time that differs from them is known to be a
- * person's correction (made in the app or directly in Excel) and is kept when the
- * report is rebuilt.
+ * the schedule supplied and which times a person corrected. A time typed directly
+ * in Excel is recognized because it differs from the scheduled one. Corrections are
+ * kept when the report is rebuilt.
  */
 
 const REPORT_SHEET = 'Attendance';
@@ -29,7 +29,10 @@ const COLUMNS = [
   { header: 'AM Start', key: 'amStart', hidden: true },
   { header: 'AM End', key: 'amEnd', hidden: true },
   { header: 'PM Start', key: 'pmStart', hidden: true },
-  { header: 'PM End', key: 'pmEnd', hidden: true }
+  { header: 'PM End', key: 'pmEnd', hidden: true },
+  // Optional: reports saved by the first version don't have these columns.
+  { header: 'Arrival Corrected', key: 'arrivalCorrected', hidden: true, optional: true },
+  { header: 'Departure Corrected', key: 'departureCorrected', hidden: true, optional: true }
 ];
 
 const TIME_KEYS = ['arrival', 'departure', 'autoArrival', 'autoDeparture', 'amStart', 'amEnd', 'pmStart', 'pmEnd'];
@@ -72,7 +75,9 @@ export const toInputTime = (value) => {
 /**
  * Session times typed for one day in the Schedule grid or Live View. Those screens
  * keep them in this browser only. The keys must match getStorageKey in
- * ScheduleGridView and LiveScheduleView. Schedule grid values win.
+ * ScheduleGridView and LiveScheduleView. Schedule grid values win. A field that was
+ * cleared, which those screens show as the default time, is returned as ''; a field
+ * nobody touched here is left out.
  */
 export const readDayTimes = (date, storage = window.localStorage) => {
   const day = new Date(date).toISOString().split('T')[0];
@@ -88,8 +93,9 @@ export const readDayTimes = (date, storage = window.localStorage) => {
   return (clientId) => {
     const times = {};
     SESSION_TIME_FIELDS.forEach(field => {
-      const value = normalizeTime(grid[clientId]?.[field]) || normalizeTime(live[`${clientId}-0`]?.[field]);
-      if (value) times[field] = value;
+      const typed = [grid[clientId]?.[field], live[`${clientId}-0`]?.[field]]
+        .find(value => value === '' || normalizeTime(value));
+      if (typed !== undefined) times[field] = normalizeTime(typed);
     });
     return times;
   };
@@ -137,9 +143,10 @@ export const buildReportRows = ({ schedule, students, staff, date, dayTimes = ()
       const previous = previousById.get(String(student.id));
       previousById.delete(String(student.id));
 
+      const typedTimes = dayTimes(student.id);
       const custom = {};
       SESSION_TIME_FIELDS.forEach(field => {
-        custom[field] = dayTimes(student.id)[field] || previous?.[field] || '';
+        custom[field] = typedTimes[field] ?? previous?.[field] ?? '';
       });
       const defaults = student.getScheduleTimes();
       const timeFor = (field) => custom[field] || normalizeTime(defaults[field]);
@@ -161,7 +168,9 @@ export const buildReportRows = ({ schedule, students, staff, date, dayTimes = ()
         notes: previous?.notes || '',
         autoArrival,
         autoDeparture,
-        ...custom
+        ...custom,
+        arrivalCorrected: isCorrected(previous, 'arrival') ? 'yes' : '',
+        departureCorrected: isCorrected(previous, 'departure') ? 'yes' : ''
       };
     });
 
@@ -175,10 +184,12 @@ export const buildReportRows = ({ schedule, students, staff, date, dayTimes = ()
   return rows.sort((a, b) => String(a.name).localeCompare(String(b.name)));
 };
 
-/** True when a person changed this time from what the schedule supplied. */
+const autoTime = (row, field) => (field === 'arrival' ? row.autoArrival : row.autoDeparture);
+
+/** True when a person set this time, even if the schedule has since changed to match it. */
 export const isCorrected = (row, field) => {
   if (!row || !row[field]) return false;
-  return row[field] !== (field === 'arrival' ? row.autoArrival : row.autoDeparture);
+  return row[`${field}Corrected`] === 'yes' || row[field] !== autoTime(row, field);
 };
 
 /** Apply edits from the app. Clearing a time puts the scheduled time back. */
@@ -186,11 +197,24 @@ export const applyEdits = (rows, edits) => rows.map(row => {
   const edit = edits[row.clientId];
   if (!edit) return row;
   const next = { ...row };
-  if ('arrival' in edit) next.arrival = normalizeTime(edit.arrival) || row.autoArrival;
-  if ('departure' in edit) next.departure = normalizeTime(edit.departure) || row.autoDeparture;
+  ['arrival', 'departure'].forEach(field => {
+    if (!(field in edit)) return;
+    next[field] = normalizeTime(edit[field]) || autoTime(row, field);
+    next[`${field}Corrected`] = next[field] !== autoTime(row, field) ? 'yes' : '';
+  });
   if ('notes' in edit) next.notes = edit.notes;
   return next;
 });
+
+/** What is still unsaved in `current` once `saved` has been written. */
+export const removeSavedEdits = (current, saved) => {
+  const remaining = {};
+  Object.entries(current).forEach(([clientId, edit]) => {
+    const unsaved = Object.entries(edit).filter(([field, value]) => saved[clientId]?.[field] !== value);
+    if (unsaved.length > 0) remaining[clientId] = Object.fromEntries(unsaved);
+  });
+  return remaining;
+};
 
 export const reportToWorkbook = ({ dateStr, rows, meta }) => {
   const [year, month, day] = dateStr.split('-').map(Number);
@@ -218,7 +242,7 @@ export const workbookToReport = (data) => {
   const grid = sheet ? XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: '', blankrows: true }) : [];
   const headers = grid[HEADER_ROW] || [];
   const positions = COLUMNS.map(column => headers.indexOf(column.header));
-  if (positions.includes(-1)) {
+  if (COLUMNS.some((column, index) => positions[index] === -1 && !column.optional)) {
     throw new Error('The existing attendance report has missing or renamed columns, so it was left unchanged.');
   }
 
@@ -230,8 +254,12 @@ export const workbookToReport = (data) => {
         // Text that is not a time (such as "around 10") is still someone's entry, so keep it.
         row[column.key] = TIME_KEYS.includes(column.key) ? normalizeTime(value) || String(value).trim() : value;
       });
-      row.arrival = row.arrival || row.autoArrival;
-      row.departure = row.departure || row.autoDeparture;
+      ['arrival', 'departure'].forEach(field => {
+        if (row[field]) return;
+        // Cleared in Excel: put the scheduled time back.
+        row[field] = autoTime(row, field);
+        row[`${field}Corrected`] = '';
+      });
       return row;
     })
     .filter(row => row.clientId !== '');

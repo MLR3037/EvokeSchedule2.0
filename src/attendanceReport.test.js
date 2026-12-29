@@ -4,7 +4,10 @@ import * as XLSX from 'xlsx';
 import { Assignment, Schedule, Staff, Student } from './types';
 import { buildReportRows, normalizeTime, readDayTimes, reportToWorkbook, toInputTime, workbookToReport } from './services/AttendanceReport';
 import { AttendanceReportService } from './services/AttendanceReportService';
+import { SharePointService } from './services/SharePointService';
 import AttendanceReportView from './components/AttendanceReportView';
+
+jest.mock('@azure/msal-browser', () => ({ PublicClientApplication: jest.fn() }));
 
 const date = new Date(2026, 11, 29, 12); // Tuesday
 const staff = [
@@ -190,4 +193,152 @@ test('the tab saves an edited departure time', async () => {
   await act(async () => { fireEvent.click(screen.getByText('Save changes')); });
   await screen.findByText('Changes saved to SharePoint.');
   expect(byId((await service.loadReport(date)).rows, 1).departure).toBe('1:30 PM');
+});
+
+describe('review fixes', () => {
+  const eleven = new Date(2026, 11, 29, 11);
+  const withStart = (amStartTime) => makeStudents().map(s => (s.id === 1 ? new Student({ ...s, amStartTime }) : s));
+  const saveWith = (service, students) =>
+    service.saveFromSchedule({ schedule, students, staff, date, now: new Date(2026, 11, 29, 8) });
+  const quiet = () => ['warn', 'error'].forEach(level => jest.spyOn(console, level).mockImplementation(() => {}));
+
+  test('1: a correction survives the schedule briefly matching it', async () => {
+    const service = new AttendanceReportService(makeSharePoint());
+    await save(service);
+    await service.saveEdits(date, { 1: { arrival: '09:00' } });
+    await saveWith(service, withStart('9:00 AM'));
+    const report = await saveWith(service, withStart('9:30 AM'));
+    expect(byId(report.rows, 1).arrival).toBe('9:00 AM');
+    const reset = await service.saveEdits(date, { 1: { arrival: '' } });
+    expect(byId(reset.rows, 1).arrival).toBe('9:30 AM');
+    expect(byId((await saveWith(service, withStart('9:45 AM'))).rows, 1).arrival).toBe('9:45 AM');
+  });
+
+  test('2: a schedule saved during the 11 AM refresh is not overwritten', async () => {
+    const sp = makeSharePoint();
+    await save(new AttendanceReportService(sp));
+    const newer = new Schedule({ date: '2026-12-29', assignments: [new Assignment({ staffId: 11, studentId: 1, session: 'AM', program: 'Primary' })] });
+    let latest = schedule;
+    sp.loadSchedule.mockImplementation(async () => Object.assign(new Schedule({ ...latest }), { hasSavedRecord: true }));
+    sp.loadAttendanceForDate.mockImplementationOnce(async () => {
+      latest = newer;
+      await new AttendanceReportService(sp).saveFromSchedule({ schedule: newer, students: makeStudents(), staff, date, now: new Date(2026, 11, 29, 10, 59) });
+      return { staff: {}, students: {} };
+    });
+    const service = new AttendanceReportService(sp);
+    expect(await service.runDailyRefresh(eleven)).toBe(true);
+    expect(byId((await service.loadReport(date)).rows, 1).amStaff).toBe('Bea Analyst');
+  });
+
+  test('3: loading a schedule strictly reports failures', async () => {
+    quiet();
+    const service = Object.create(SharePointService.prototype);
+    Object.assign(service, { siteUrl: 'https://example.test', accessToken: 'token', isAuthenticated: () => true });
+    service.retryFetch = async () => ({ ok: true, json: async () => ({ d: { results: [{ ID: 7 }] } }) });
+    service.fetchAllPages = async () => { throw new Error('503'); };
+    expect((await service.loadSchedule('2026-12-29')).assignments).toEqual([]);
+    await expect(service.loadSchedule('2026-12-29', { strict: true })).rejects.toThrow('staff assignments');
+    service.retryFetch = async () => ({ ok: false, status: 503, text: async () => '' });
+    await expect(service.loadSchedule('2026-12-29', { strict: true })).rejects.toThrow('saved schedule');
+  });
+
+  test('3: a failed load leaves the report alone so it can be retried', async () => {
+    const sp = makeSharePoint();
+    const service = new AttendanceReportService(sp);
+    await save(service);
+    sp.loadSchedule.mockImplementationOnce(async (_, options) => {
+      if (options?.strict) throw new Error('load failed');
+      return Object.assign(new Schedule({ date: '2026-12-29' }), { hasSavedRecord: true });
+    });
+    await expect(service.runDailyRefresh(eleven)).rejects.toThrow('load failed');
+    const report = await service.loadReport(date);
+    expect(byId(report.rows, 1).amStaff).toBe('Tess Tech');
+    expect(report.meta.dailyRefresh).toBeUndefined();
+  });
+
+  test('3: a partly saved schedule is rejected until its assignments match', async () => {
+    quiet();
+    const service = Object.create(SharePointService.prototype);
+    Object.assign(service, { siteUrl: 'https://example.test', accessToken: 'token', isAuthenticated: () => true });
+    const item = (StaffID, StudentID, Session) => ({ StaffID, StudentID, Session, Program: 'Primary' });
+    const first = { staffId: 10, studentId: 1, session: 'AM', program: 'Primary' };
+    const second = { staffId: 11, studentId: 1, session: 'PM', program: 'primary' };
+    const record = { ID: 7, AssignmentsSummary: service.generateAssignmentsSummary([first, second, second]) };
+    service.retryFetch = async () => ({ ok: true, json: async () => ({ d: { results: [record] } }) });
+    const load = (items) => {
+      service.fetchAllPages = async () => items;
+      return service.loadSchedule('2026-12-29', { strict: true });
+    };
+
+    await expect(load([item(10, 1, 'AM')])).rejects.toThrow('did not finish');
+    await expect(load([item(10, 1, 'AM'), item(12, 1, 'PM')])).rejects.toThrow('did not finish');
+    expect((await load([item(11, 1, 'PM'), item(10, 1, 'AM')])).assignments).toHaveLength(2);
+
+    // The schedule screen still opens a partial save, and older records still load.
+    service.fetchAllPages = async () => [item(10, 1, 'AM')];
+    expect((await service.loadSchedule('2026-12-29')).assignments).toHaveLength(1);
+    record.AssignmentsSummary = '{"totalAssignments":2}';
+    expect((await load([item(10, 1, 'AM')])).assignments).toHaveLength(1);
+  });
+
+  test('4: a refresh keeps the saved session times over older ones in this browser', async () => {
+    const sp = makeSharePoint();
+    const key = 'evoke-schedule-lunch-2026-12-29';
+    localStorage.setItem(key, JSON.stringify({ 1: { amStart: '10:00 AM' } }));
+    await save(new AttendanceReportService(sp));
+    localStorage.setItem(key, JSON.stringify({ 1: { amStart: '9:00 AM' } }));
+    const service = new AttendanceReportService(sp);
+    await service.runDailyRefresh(eleven);
+    expect(byId((await service.loadReport(date)).rows, 1).arrival).toBe('10:00 AM');
+  });
+
+  test('5: finishing a save keeps edits typed after reopening the tab', async () => {
+    const service = new AttendanceReportService(makeSharePoint());
+    await save(service);
+    let finishSave;
+    const realSave = service.saveEdits.bind(service);
+    service.saveEdits = (...args) => new Promise(resolve => { finishSave = () => realSave(...args).then(resolve); });
+    const Harness = () => {
+      const [edits, setEdits] = React.useState({});
+      const [open, setOpen] = React.useState(true);
+      const [version, setVersion] = React.useState(0);
+      return <>
+        <button onClick={() => setOpen(value => !value)}>Toggle</button>
+        {open && <AttendanceReportView reportService={service} currentDate={date} version={version} edits={edits} onEditsChange={setEdits} onSavedElsewhere={() => setVersion(v => v + 1)} />}
+      </>;
+    };
+    render(<Harness />);
+    const field = async (label) => {
+      const input = await screen.findByLabelText(label);
+      await waitFor(() => expect(input).not.toBeDisabled());
+      return input;
+    };
+    fireEvent.change(await field('Departure time for Client A'), { target: { value: '13:30' } });
+    fireEvent.click(screen.getByText('Save changes'));
+    fireEvent.click(screen.getByText('Toggle'));
+    fireEvent.click(screen.getByText('Toggle'));
+    fireEvent.change(await field('Arrival time for Client A'), { target: { value: '09:10' } });
+    await act(async () => { await finishSave(); });
+    expect((await field('Arrival time for Client A')).value).toBe('09:10');
+    expect((await field('Departure time for Client A')).value).toBe('13:30');
+    expect(screen.getByText('You have unsaved changes.')).toBeInTheDocument();
+  });
+
+  test('6: clearing a session time on the schedule restores the default', async () => {
+    const service = new AttendanceReportService(makeSharePoint());
+    const key = 'evoke-schedule-lunch-2026-12-29';
+    localStorage.setItem(key, JSON.stringify({ 1: { amStart: '9:00 AM' } }));
+    expect(byId((await save(service)).rows, 1).arrival).toBe('9:00 AM');
+    localStorage.setItem(key, JSON.stringify({ 1: { amStart: '' } }));
+    expect(byId((await save(service)).rows, 1).arrival).toBe('8:45 AM');
+  });
+
+  test('reports saved by the first version still open and keep their corrections', () => {
+    const rows = build().map(row => (row.clientId === 1 ? { ...row, arrival: '9:20 AM' } : row));
+    const workbook = XLSX.read(reportToWorkbook({ dateStr: '2026-12-29', rows, meta: {} }), { type: 'array' });
+    const grid = XLSX.utils.sheet_to_json(workbook.Sheets.Attendance, { header: 1, defval: '', blankrows: true });
+    workbook.Sheets.Attendance = XLSX.utils.aoa_to_sheet(grid.map(cells => cells.slice(0, 15)));
+    const old = workbookToReport(XLSX.write(workbook, { type: 'array', bookType: 'xlsx' }));
+    expect(byId(build({ previousRows: old.rows }), 1)).toMatchObject({ arrival: '9:20 AM', arrivalCorrected: 'yes' });
+  });
 });

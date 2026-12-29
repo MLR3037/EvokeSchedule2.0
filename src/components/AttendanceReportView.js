@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, ExternalLink, FileText, RefreshCw, Save } from 'lucide-react';
-import { applyEdits, isCorrected, toInputTime } from '../services/AttendanceReport.js';
+import { applyEdits, isCorrected, removeSavedEdits, toInputTime } from '../services/AttendanceReport.js';
 
 /**
  * Shows the attendance report saved for the selected day and lets staff correct
  * arrival and departure times. Unsaved edits live in the parent so they survive
  * switching tabs.
  */
-const AttendanceReportView = ({ reportService, currentDate, version, edits, onEditsChange }) => {
+const AttendanceReportView = ({ reportService, currentDate, version, edits, onEditsChange, onSavedElsewhere }) => {
   const [report, setReport] = useState(null);
   const [busy, setBusy] = useState('loading'); // '', 'loading', 'saving' or 'refreshing'
   const [error, setError] = useState('');
@@ -47,14 +47,16 @@ const AttendanceReportView = ({ reportService, currentDate, version, edits, onEd
 
   const handleEdit = (clientId, field, value) => {
     setMessage('');
-    onEditsChange({ ...edits, [clientId]: { ...edits[clientId], [field]: value } });
+    onEditsChange(current => ({ ...current, [clientId]: { ...current[clientId], [field]: value } }));
   };
 
   const handleSave = async () => {
     const outcome = await run('saving', () => reportService.saveEdits(currentDate, edits));
     if (!outcome) return;
-    onEditsChange({});
+    // Something else may have been typed since, if the tab was closed and reopened.
+    onEditsChange(current => removeSavedEdits(current, edits));
     if (outcome.isCurrent) setMessage('Changes saved to SharePoint.');
+    else onSavedElsewhere();
   };
 
   const handleRefresh = async () => {

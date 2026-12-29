@@ -12,6 +12,7 @@ export const REPORT_FOLDER = 'Attendance Reports';
 export const DAILY_REFRESH_HOUR = 11; // local time
 
 const MAX_WRITE_ATTEMPTS = 4;
+const UNCHANGED = Symbol('unchanged');
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 const isPastRefreshTime = (now) => now.getHours() >= DAILY_REFRESH_HOUR;
@@ -32,23 +33,43 @@ export class AttendanceReportService {
 
   /** Build or rebuild a day's report from the schedule that was just saved. */
   saveFromSchedule({ schedule, students, staff, date, now = new Date() }) {
-    const dateStr = formatReportDate(date);
     const dayTimes = readDayTimes(date);
-    const coversDailyRefresh = isPastRefreshTime(now) && dateStr === formatReportDate(now);
-    return this.enqueue(() => this.updateFile(dateStr, existing => ({
+    return this.enqueue(() => this.updateFile(formatReportDate(date), existing =>
+      this.buildReport({ schedule, students, staff, date, now, dayTimes, existing })));
+  }
+
+  /**
+   * Rebuild a day's report from the most recent schedule save in SharePoint, or
+   * return null when nothing has been saved. The schedule is loaded after the report
+   * is read, so if another computer saves meanwhile, the write is refused and
+   * updateFile starts over with the newer schedule.
+   */
+  refreshFromSavedSchedule(date, now = new Date(), { onlyIfDue = false } = {}) {
+    return this.enqueue(() => this.updateFile(formatReportDate(date), async existing => {
+      if (onlyIfDue && existing?.meta.dailyRefresh === 'done') return UNCHANGED;
+      const source = await this.loadSavedSchedule(date);
+      if (!source) return null;
+      // The report already holds the session times from the last save. This browser's
+      // own copy may be older, so it is only used when there is no report yet.
+      const dayTimes = existing ? undefined : readDayTimes(date);
+      return this.buildReport({ ...source, date, now, dayTimes, existing });
+    }));
+  }
+
+  buildReport({ schedule, students, staff, date, now, dayTimes, existing }) {
+    const coversDailyRefresh = isPastRefreshTime(now) && formatReportDate(date) === formatReportDate(now);
+    return {
       rows: buildReportRows({ schedule, students, staff, date, dayTimes, previousRows: existing?.rows }),
       meta: {
         ...existing?.meta,
         updatedAt: now.toISOString(),
         ...(coversDailyRefresh ? { dailyRefresh: 'done' } : {})
       }
-    })));
+    };
   }
 
-  /** Rebuild a day's report from the most recent schedule save in SharePoint. */
-  async refreshFromSavedSchedule(date, now = new Date()) {
-    await this.ensureSignedIn();
-    const schedule = await this.sharePoint.loadSchedule(date);
+  async loadSavedSchedule(date) {
+    const schedule = await this.sharePoint.loadSchedule(date, { strict: true });
     if (!schedule.hasSavedRecord) return null;
 
     const [staff, students, attendance] = await Promise.all([
@@ -68,7 +89,7 @@ export class AttendanceReportService {
         absentFullDay: day?.absentFullDay || false
       });
     });
-    return this.saveFromSchedule({ schedule, students: studentsForDay, staff, date, now });
+    return { schedule, students: studentsForDay, staff };
   }
 
   /**
@@ -82,9 +103,7 @@ export class AttendanceReportService {
 
     // Midday keeps the date the same in UTC, which the saved session times are keyed by.
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12);
-    const existing = await this.loadReport(today);
-    if (existing?.meta.dailyRefresh === 'done') return true;
-    return (await this.refreshFromSavedSchedule(today, now)) !== null;
+    return (await this.refreshFromSavedSchedule(today, now, { onlyIfDue: true })) !== null;
   }
 
   /** Save corrections from the Attendance Report tab, keyed by client ID. */
@@ -188,7 +207,10 @@ export class AttendanceReportService {
     };
   }
 
-  /** Read, change and write a report, starting over if someone else saved it meanwhile. */
+  /**
+   * Read, change and write a report, starting over if someone else saved it meanwhile.
+   * `change` may return null to give up, or UNCHANGED to keep the report as it is.
+   */
   async updateFile(dateStr, change) {
     await this.ensureSignedIn();
     const folderPath = await this.getFolderPath();
@@ -196,7 +218,10 @@ export class AttendanceReportService {
 
     for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
       const existing = await this.readFile(dateStr);
-      const body = reportToWorkbook({ dateStr, ...change(existing) });
+      const changed = await change(existing);
+      if (changed === null) return null;
+      if (changed === UNCHANGED) return existing;
+      const body = reportToWorkbook({ dateStr, ...changed });
 
       let response;
       if (existing) {
